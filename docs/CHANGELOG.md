@@ -6,6 +6,7 @@
 </tr>
 <tr>
 <td>
+<a href="#24.18.1-0">24.18.1-0</a><br/>
 <a href="#24.18.0-0">24.18.0-0</a><br/>
 <a href="#18.20.4">18.20.4</a><br/>
 <a href="#18.17.3">18.17.3</a><br/>
@@ -34,9 +35,17 @@
 </tr>
 </table>
 
+<a id="24.18.1-0"></a>
+
+## 2026-08-12, Version 24.18.1-0 (Current)
+
+This AutoDroid-maintained release rebases the audited mobile patch series
+onto the upstream Node.js 24.18.1 security release. It contains the July 2026
+Node.js security fixes while retaining the Android/iOS mobile adaptations.
+
 <a id="24.18.0-0"></a>
 
-## 2026-08-11, Version 24.18.0-0 (Current)
+## 2026-08-11, Version 24.18.0-0
 
 First release on the Node.js 24 line. The project moved from a rebased fork to a **patches-only recipe** — a pinned upstream tag plus a reviewable series of patches, reconstructed and verified byte-for-byte before every build. See [`PATCHES.md`](./PATCHES.md) for the model.
 

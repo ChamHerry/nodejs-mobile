@@ -1,0 +1,257 @@
+name: AutoDroid Node Mobile Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "受控发布标签，例如 v24.18.1-autodroid.1"
+        required: true
+        default: "v24.18.1-autodroid.1"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: autodroid-node-mobile-v24.18.1-release
+  cancel-in-progress: false
+
+env:
+  ANDROID_NDK_VERSION: r27d
+  ANDROID_NDK_REVISION: 27.3.13750724
+  ANDROID_API_LEVEL: "24"
+  TARGET_ARCH: arm64
+  TARGET_ABI: arm64-v8a
+  NODE_VERSION: 24.18.1
+  NODE_MODULES_ABI: "137"
+  UPSTREAM_TAG_OBJECT: e83c52d66f229f6119e8de04cc88f65f8b73c215
+  UPSTREAM_COMMIT: 9623d9ad85d37d2f0610ec4a82b48182cf2c6061
+  RECIPE_SOURCE_BASE: a01faac8af0250a07f30a5e06e5730feb8de874e
+  EXPECTED_SOURCE_TREE: 5cc2f4827de76aff03386b1958550f6be7ccaa9d
+
+jobs:
+  build-sign-release:
+    name: Build, sign and release Android arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: 检出固定维护分支
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验发布输入与 recipe 边界
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${{ inputs.release_tag }}" =~ ^v24\.18\.1-autodroid\.[1-9][0-9]*$ ]]; then
+            echo "非法 release_tag: ${{ inputs.release_tag }}" >&2
+            exit 1
+          fi
+          test "${GITHUB_REF_NAME}" = "codex/autodroid-node-v24.18.1-android"
+          test "$(grep -Ev '^\s*(#|$)' upstream-base.txt | head -n1 | tr -d '[:space:]')" = "v24.18.1"
+          test "$(grep -Ev '^\s*(#|$)' expected-tree.txt | head -n1 | tr -d '[:space:]')" = "${EXPECTED_SOURCE_TREE}"
+          git cat-file -e "${RECIPE_SOURCE_BASE}^{commit}"
+          unexpected_files="$({
+            git diff --name-only "${RECIPE_SOURCE_BASE}..HEAD" |
+              grep -Ev '^(\.github/CODEOWNERS|\.github/workflows/autodroid-(release|verify)\.yml|docs/AUTODROID_MAINTENANCE\.md|docs/CHANGELOG\.md|docs/RELEASING\.md|README\.md|upstream-base\.txt|expected-tree\.txt|mobile-src/src/node_mobile_version\.h)$'
+          } || true)"
+          if [[ -n "${unexpected_files}" ]]; then
+            echo "维护分支包含未经批准的 recipe 或补丁变更:" >&2
+            printf '%s\n' "${unexpected_files}" >&2
+            exit 1
+          fi
+          test "$(git tag -l "${{ inputs.release_tag }}")" = ""
+
+      - name: 安装固定构建工具
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils gcc-multilib g++-multilib jq rsync zip
+
+      - name: 安装 Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
+        with:
+          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
+          add-to-path: false
+
+      - name: 校验 NDK 精确版本
+        shell: bash
+        env:
+          NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          actual="$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "${NDK_PATH}/source.properties")"
+          test "${actual}" = "${ANDROID_NDK_REVISION}"
+
+      - name: 冷重建并校验完整源树
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-remote https://github.com/nodejs/node.git "refs/tags/v24.18.1" |
+            grep -F "${UPSTREAM_TAG_OBJECT}"
+          git ls-remote https://github.com/nodejs/node.git "refs/tags/v24.18.1^{}" |
+            grep -F "${UPSTREAM_COMMIT}"
+          scripts/prepare.sh materialized
+          test "$(git -C materialized rev-parse 'v24.18.1^{commit}')" = "${UPSTREAM_COMMIT}"
+          test "$(git -C materialized rev-parse 'HEAD^{tree}')" = "${EXPECTED_SOURCE_TREE}"
+          test "$(grep -cvE '^\s*(#|$)' patches/series)" = "19"
+          test ! -d materialized/.github/workflows ||
+            test -z "$(find materialized/.github/workflows -type f -print -quit)"
+
+      - name: 构建 Node Mobile arm64
+        shell: bash
+        env:
+          NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
+          LDFLAGS: -Wl,-z,max-page-size=16384
+        run: |
+          set -euo pipefail
+          cd materialized
+          ./tools/android_build.sh "${NDK_PATH}" "${ANDROID_API_LEVEL}" "${TARGET_ARCH}"
+
+      - name: 校验 ELF 与运行时合同
+        shell: bash
+        run: |
+          set -euo pipefail
+          library="materialized/out_android/${TARGET_ABI}/libnode.so"
+          test -s "${library}"
+          readelf -h "${library}" | grep -F 'Machine:' | grep -F 'AArch64'
+          readelf -d "${library}" | grep -F '(SONAME)' | grep -F '[libnode.so]'
+          readelf -lW "${library}" |
+            awk '$1 == "LOAD" { if ($NF != "0x4000") exit 1; count++ } END { exit count == 0 }'
+          grep -F '#define NODE_MAJOR_VERSION 24' materialized/src/node_version.h
+          grep -F '#define NODE_MINOR_VERSION 18' materialized/src/node_version.h
+          grep -F '#define NODE_PATCH_VERSION 1' materialized/src/node_version.h
+          grep -R -F '#define NODE_MODULE_VERSION 137' materialized/src materialized/deps | head -1
+
+      - name: 组装确定性发布目录
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag="${{ inputs.release_tag }}"
+          archive="nodejs-mobile-${release_tag}-android-arm64.zip"
+          mkdir -p "release/bin/${TARGET_ABI}" release/include
+          cp "materialized/out_android/${TARGET_ABI}/libnode.so" "release/bin/${TARGET_ABI}/libnode.so"
+          cp -R materialized/out_android/libnode/include/. release/include/
+          cp materialized/LICENSE release/LICENSE
+          lib_sha="$(sha256sum "release/bin/${TARGET_ABI}/libnode.so" | cut -d' ' -f1)"
+          jq -n \
+            --arg releaseTag "${release_tag}" \
+            --arg sourceRepository "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --arg sourceCommit "${GITHUB_SHA}" \
+            --arg recipeSourceBase "${RECIPE_SOURCE_BASE}" \
+            --arg upstreamTagObject "${UPSTREAM_TAG_OBJECT}" \
+            --arg upstreamCommit "${UPSTREAM_COMMIT}" \
+            --arg expectedSourceTree "${EXPECTED_SOURCE_TREE}" \
+            --arg nodeVersion "${NODE_VERSION}" \
+            --arg modulesAbi "${NODE_MODULES_ABI}" \
+            --arg ndkRevision "${ANDROID_NDK_REVISION}" \
+            --arg androidApiLevel "${ANDROID_API_LEVEL}" \
+            --arg libnodeSha256 "${lib_sha}" \
+            '{
+              schemaVersion: 1,
+              releaseTag: $releaseTag,
+              sourceRepository: $sourceRepository,
+              sourceCommit: $sourceCommit,
+              recipeSourceBase: $recipeSourceBase,
+              upstream: {
+                tag: "v24.18.1",
+                tagObject: $upstreamTagObject,
+                commit: $upstreamCommit,
+                expectedSourceTree: $expectedSourceTree
+              },
+              runtime: {
+                engine: "nodejs-mobile",
+                nodeVersion: $nodeVersion,
+                modulesAbi: $modulesAbi,
+                arch: "arm64",
+                moduleFormat: "commonjs"
+              },
+              toolchain: {
+                os: "ubuntu-24.04",
+                ndkRevision: $ndkRevision,
+                androidApiLevel: ($androidApiLevel | tonumber),
+                targetAbi: "arm64-v8a",
+                maxPageSize: 16384
+              },
+              libnodeSha256: $libnodeSha256
+            }' > release/runtime-manifest.json
+          printf 'archive=%s\n' "${archive}" >> "${GITHUB_OUTPUT}"
+
+      - name: 生成 SPDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b
+        with:
+          path: release
+          format: spdx-json
+          output-file: release/SBOM.spdx.json
+          upload-artifact: false
+
+      - name: 创建确定性归档与摘要
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          set -euo pipefail
+          find release -exec touch -h -t 198001010000 {} +
+          (
+            cd release
+            find . -type f -print | LC_ALL=C sort |
+              TZ=UTC zip -X -q "${GITHUB_WORKSPACE}/${ARCHIVE}" -@
+          )
+          sha256sum "${ARCHIVE}" > SHA256SUMS
+
+      - name: 安装 cosign
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5
+
+      - name: 生成 Sigstore keyless 签名并立即验证
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle "${ARCHIVE}.sigstore.json" "${ARCHIVE}"
+          cosign verify-blob \
+            --bundle "${ARCHIVE}.sigstore.json" \
+            --certificate-identity-regexp '^https://github.com/ChamHerry/nodejs-mobile/.github/workflows/autodroid-release\.yml@refs/heads/codex/autodroid-node-v24\.18\.1-android$' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            "${ARCHIVE}"
+
+      - name: 生成 GitHub build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: ${{ steps.package.outputs.archive }}
+
+      - name: 上传工作流证据
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: autodroid-node-mobile-${{ inputs.release_tag }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.archive }}.sigstore.json
+            SHA256SUMS
+
+      - name: 创建受控 GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ inputs.release_tag }}" \
+            "${ARCHIVE}" \
+            "${ARCHIVE}.sigstore.json" \
+            SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --prerelease \
+            --title "AutoDroid Node Mobile ${{ inputs.release_tag }}" \
+            --notes "AutoDroid 受控 Node Mobile Android arm64 发布。Node ${NODE_VERSION}（官方安全基线），modules ABI ${NODE_MODULES_ABI}，NDK ${ANDROID_NDK_REVISION}，API ${ANDROID_API_LEVEL}，16 KiB page alignment。发布包内含 runtime manifest、SPDX SBOM 与 LICENSE；外附 Sigstore bundle、SHA256SUMS 与 GitHub build provenance。"

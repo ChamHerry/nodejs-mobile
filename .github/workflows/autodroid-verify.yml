@@ -1,0 +1,129 @@
+name: AutoDroid Node Mobile Verify
+
+on:
+  push:
+    branches:
+      - codex/autodroid-node-v24.18.1-android
+  pull_request:
+    branches:
+      - codex/autodroid-node-v24.18.1-android
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autodroid-node-mobile-verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify controlled recipe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: 检出受控维护分支
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验受控变更边界
+        shell: bash
+        run: |
+          set -euo pipefail
+          recipe_base=a01faac8af0250a07f30a5e06e5730feb8de874e
+          git cat-file -e "${recipe_base}^{commit}"
+          unexpected_files="$({
+            git diff --name-only "${recipe_base}..HEAD" |
+              grep -Ev '^(\.github/CODEOWNERS|\.github/workflows/autodroid-(release|verify)\.yml|docs/AUTODROID_MAINTENANCE\.md|docs/CHANGELOG\.md|docs/RELEASING\.md|README\.md|upstream-base\.txt|expected-tree\.txt|mobile-src/src/node_mobile_version\.h)$'
+          } || true)"
+          if [[ -n "${unexpected_files}" ]]; then
+            echo "维护分支包含未经批准的 recipe 或补丁变更:" >&2
+            printf '%s\n' "${unexpected_files}" >&2
+            exit 1
+          fi
+          test "$(git diff --name-only "${recipe_base}..HEAD" -- patches mobile-src |
+            grep -v '^mobile-src/src/node_mobile_version\.h$' | wc -l | tr -d ' ')" = "0"
+
+      - name: 校验 recipe 分区
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+
+          failures = []
+          series = [
+              line.strip()
+              for line in open("patches/series", encoding="utf-8")
+              if line.strip() and not line.startswith("#")
+          ]
+          on_disk = sorted(
+              name for name in os.listdir("patches") if name.endswith(".patch")
+          )
+          if sorted(series) != on_disk:
+              failures.append("series 与磁盘 patch 文件不一致")
+
+          owners = {}
+          for raw in open("patches/files.map", encoding="utf-8"):
+              line = raw.rstrip("\n")
+              if not line or line.startswith("#"):
+                  continue
+              patch, path = line.split("\t", 1)
+              if patch not in series:
+                  failures.append(f"files.map 引用未知 patch: {patch}")
+              if path in owners:
+                  failures.append(f"{path} 被多个 patch 所有")
+              owners[path] = patch
+
+          for patch in series:
+              diffed = set()
+              with open(os.path.join("patches", patch), encoding="utf-8") as handle:
+                  for line in handle:
+                      match = re.match(r"^diff --git a/(.*) b/", line)
+                      if match:
+                          diffed.add(match.group(1))
+              mapped = {path for path, owner in owners.items() if owner == patch}
+              if diffed != mapped:
+                  failures.append(f"{patch} 的 diff 与 files.map 不一致")
+
+          if len(series) != 19:
+              failures.append(f"预期 19 个 patch，实际 {len(series)}")
+          if failures:
+              raise SystemExit("\n".join(failures))
+          print(f"recipe 分区有效: {len(series)} patches, {len(owners)} paths")
+          PY
+
+      - name: 冷重建并校验完整源树
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(grep -Ev '^\s*(#|$)' upstream-base.txt | head -n1 | tr -d '[:space:]')" = "v24.18.1"
+          test "$(grep -Ev '^\s*(#|$)' expected-tree.txt | head -n1 | tr -d '[:space:]')" = "5cc2f4827de76aff03386b1958550f6be7ccaa9d"
+          scripts/prepare.sh materialized
+          test "$(git -C materialized rev-parse 'v24.18.1^{commit}')" = "9623d9ad85d37d2f0610ec4a82b48182cf2c6061"
+          test "$(git -C materialized rev-parse 'HEAD^{tree}')" = "5cc2f4827de76aff03386b1958550f6be7ccaa9d"
+          grep -F '#define NODE_MAJOR_VERSION 24' materialized/src/node_version.h
+          grep -F '#define NODE_MINOR_VERSION 18' materialized/src/node_version.h
+          grep -F '#define NODE_PATCH_VERSION 1' materialized/src/node_version.h
+          grep -R -F '#define NODE_MODULE_VERSION 137' materialized/src materialized/deps | head -1
+          test ! -d materialized/.github/workflows ||
+            test -z "$(find materialized/.github/workflows -type f -print -quit)"
+
+      - name: 校验移动测试清单和测试补丁
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r test_path; do
+            case "${test_path}" in ""|\#*) continue ;; esac
+            count=$((count + 1))
+            if [[ ! -f "materialized/test/${test_path}.js" &&
+                  ! -f "materialized/test/${test_path}.mjs" ]]; then
+              echo "清单测试不存在: ${test_path}" >&2
+              exit 1
+            fi
+          done < materialized/tools/mobile-test/curated-device-tests.txt
+          test "${count}" -ge 100
+          (cd materialized && ./tools/mobile-test/audit-test-edits.sh)
